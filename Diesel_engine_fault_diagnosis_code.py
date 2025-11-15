@@ -53,9 +53,9 @@ if __name__ == "__main__":
     # --- [Code Improvement] 1. Replace with your CSV data ---
     print("Step 1: Preparing data...")
     try:
-        data = pd.read_csv('../data/100%_Target_Total.csv')
+        data = pd.read_csv('../data/Engine_dataset.csv')
     except FileNotFoundError:
-        print("Error: CSV file not found. Please ensure the path '../data/100%_engine_dataset.csv' is correct.")
+        print("Error: CSV file not found. Please ensure the path '../data/Engine_dataset.csv' is correct.")
         exit()
 
     X = data.drop('y_label', axis=1)
@@ -475,3 +475,4 @@ if __name__ == "__main__":
     # --- End ---
 
     print("\n--- Script execution finished ---")
+
