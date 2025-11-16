@@ -1,18 +1,32 @@
 import numpy as np
 import pandas as pd
-import warnings  # <-- 1. Import warnings module
+import warnings
 import matplotlib.pyplot as plt
 import seaborn as sns
+
+# --- [NEW] Import GA library ---
+# You must install this library: pip install geneticalgorithm
+try:
+    from geneticalgorithm import geneticalgorithm as ga
+except ImportError:
+    print("=" * 50)
+    print("Warning: 'geneticalgorithm' library not found.")
+    print("Please install: pip install geneticalgorithm")
+    print("Will skip Genetic Algorithm (GA) comparison.")
+    print("=" * 50)
+    ga = None  # Set to None to skip later
+
 # --- Sklearn ---
 from matplotlib.colors import LinearSegmentedColormap
 from sklearn.feature_selection import mutual_info_classif
 from sklearn.model_selection import cross_val_score, train_test_split
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.preprocessing import StandardScaler  # <-- [Code Improvement] 1. Import StandardScaler
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import accuracy_score
 
 # --- Scikit-Optimize (Skopt) ---
-from skopt import gp_minimize
-from skopt.space import Integer, Categorical  # <-- Import Categorical
+from skopt import gp_minimize, dummy_minimize, forest_minimize  # Import other optimizers
+from skopt.space import Integer, Categorical
 from skopt.utils import use_named_args
 
 # --- SHAP ---
@@ -50,10 +64,10 @@ if __name__ == "__main__":
     # To bypass the 'SYNCHRONIZE' error, parallel processing has been disabled (n_jobs=1).
     # The script will run slowly. Upgrading to Python 3.10+ is strongly recommended.
 
-    # --- [Code Improvement] 1. Replace with your CSV data ---
+    # --- 1. Replace with your CSV data ---
     print("Step 1: Preparing data...")
     try:
-        data = pd.read_csv('../data/Engine_dataset.csv')
+        data = pd.read_csv('../data/100%_Target_Total.csv')
     except FileNotFoundError:
         print("Error: CSV file not found. Please ensure the path '../data/Engine_dataset.csv' is correct.")
         exit()
@@ -68,6 +82,8 @@ if __name__ == "__main__":
 
     features = data.columns[:-1]  # Select all columns except the last one as features
 
+    # --- [Code completion 1/2: Heatmap] ---
+    print("Running: Correlation Heatmap")
     # Parameter correlation analysis. Calculate the correlation matrix between parameters (Pearson correlation).
     data_scaled_df = pd.DataFrame(data[features], columns=features)
     corr_matrix = data_scaled_df.corr()
@@ -117,7 +133,6 @@ if __name__ == "__main__":
         cbar=False
     )
 
-    # heatmap = sns.heatmap(df_corr, annot=True, fmt=".2f", cmap='coolwarm', vmin=0, vmax=1, annot_kws={"size": 12})
     # Get the colorbar object
     cbar = heatmap.collections[0].colorbar
     # Set the colorbar ticks to point inwards
@@ -126,7 +141,6 @@ if __name__ == "__main__":
             direction='in',  # ticks inwards
             labelsize=15,  # tick label font size
         )
-    # cbar.ax.tick_params(direction='in', labelsize=15)
     # Set main plot tick parameters
     plt.tick_params(axis='both', which='both', length=0)
     plt.xticks(fontsize=15)  # Adjust x-axis tick label font size
@@ -138,7 +152,10 @@ if __name__ == "__main__":
     # Show the heatmap
     plt.plot()
     plt.show()
-# ====================================================================================================================
+    # ====================================================================================================================
+
+    # --- [Code completion 2/2: Mutual Information Plot] ---
+    print("Running: Mutual Information Plot")
     # Calculate mutual information
     # 'X' represents the features, 'y' represents the target variable
     mi = mutual_info_classif(X, y, random_state=42)
@@ -154,9 +171,6 @@ if __name__ == "__main__":
     mi_df = mi_df.sort_values('MI Score', ascending=False)
 
     # --- Plotting Section ---
-    # Note: The original code plots the data twice (once with plt.barh, once with sns.barplot).
-    # The following code uses the sns.barplot approach which aligns with the mi_df DataFrame.
-
     plt.figure(figsize=(20, 9))
     # Plot horizontal bar chart using Seaborn, already sorted by 'MI Score'
     sns.barplot(x='MI Score', y='Feature', data=mi_df, palette='viridis')
@@ -190,7 +204,9 @@ if __name__ == "__main__":
     plt.tight_layout()  # Adjust layout to prevent labels from overlapping
     plt.plot()  # This line is not necessary for showing the plot
     plt.show()  # Display the plot
-# ====================================================================================================================
+    # ====================================================================================================================
+
+    # --- Step 1 (Continued): Data Processing ---
     # Get the number of classes
     N_CLASSES = y.nunique()
     print(f"Data loaded. Loaded from CSV. Number of classes: {N_CLASSES}")
@@ -222,12 +238,12 @@ if __name__ == "__main__":
     X_train_scaled = scaler.fit_transform(X_train)
     X_test_scaled = scaler.transform(X_test)
     print("Data scaling complete.")
-    # --- [Code Improvement] Step 1 End ---
+    # --- Step 1 End ---
 
     # --- 2. Define hyperparameter search space ---
     print("\nStep 2: Defining hyperparameter search space...")
+    # This space is for SKOPT-based optimizers
     search_space = [
-        # [Code Modification] Removed float 0.5 to prevent type-mixing bug
         Categorical(['sqrt', 'log2'], name='max_features'),
         Integer(3, 10, name='min_samples_leaf'),
         Integer(5, 50, name='n_estimators'),
@@ -235,71 +251,234 @@ if __name__ == "__main__":
     ]
 
     # --- 3. Define objective function (for Bayesian Optimization) ---
-    print("\nStep 3: Defining objective function for Bayesian Optimization...")
+    print("\nStep 3: Defining objective function...")
 
+    # This model instance is shared by all optimizers
     rf_model_for_opt = RandomForestClassifier(criterion='gini', random_state=42)
 
 
+    # Objective function for SKOPT (BO, Random Search)
     @use_named_args(search_space)
-    def objective_function(**params):
+    def objective_function_skopt(**params):
         rf_model_for_opt.set_params(**params)
 
-        # [Code Improvement] Objective function uses scaled data
         score = np.mean(cross_val_score(
             rf_model_for_opt,
-            X_train_scaled,  # <-- Use X_train_scaled
+            X_train_scaled,
             y_train,
             cv=3,
             n_jobs=1,
             scoring='accuracy'
         ))
+        return -score  # skopt minimizes, so we return negative accuracy
+
+
+    # Objective function for GA (Genetic Algorithm)
+    # GA libraries pass a vector 'x', not named args
+    def objective_function_ga(x):
+        # x[0] = max_features (0='sqrt', 1='log2')
+        # x[1] = min_samples_leaf
+        # x[2] = n_estimators
+        # x[3] = max_depth
+
+        # 1. Map parameters from vector
+        max_features_val = 'sqrt' if int(x[0]) == 0 else 'log2'
+
+        params = {
+            'max_features': max_features_val,
+            'min_samples_leaf': int(x[1]),
+            'n_estimators': int(x[2]),
+            'max_depth': int(x[3])
+        }
+
+        # 2. Run cross-validation
+        rf_model_for_opt.set_params(**params)
+        score = np.mean(cross_val_score(
+            rf_model_for_opt,
+            X_train_scaled,
+            y_train,
+            cv=3,
+            n_jobs=1,
+            scoring='accuracy'
+        ))
+        # GA minimizes, so we return -score
         return -score
 
 
-    # --- 4. Run Bayesian Optimization (Gaussian Process) ---
-    print("\nStep 4: Starting Bayesian Optimization (Gaussian Process)...")
-    print("This will take some time as parallel processing is disabled...")
+    # --- 4. [REVISED] Run Optimization Algorithm Comparison ---
+    print("\nStep 4: Starting Hyperparameter Optimization Comparison...")
+    print("This will take some time...")
 
-    opt_result = gp_minimize(
-        func=objective_function,
+    N_CALLS = 50  # Total number of evaluations for each algorithm
+    N_INITIAL_POINTS = 10  # For BO
+
+    optimization_results = {}
+
+    # --- 4.A: Standard Bayesian Optimization (BO-GP) ---
+    print("\nRunning 1/4: Standard Bayesian Optimization (GP)...")
+    opt_result_gp = gp_minimize(
+        func=objective_function_skopt,
         dimensions=search_space,
-        n_calls=50,
-        n_initial_points=10,
+        n_calls=N_CALLS,
+        n_initial_points=N_INITIAL_POINTS,
         acq_func='EI',
         random_state=42,
-        n_jobs=1  # [Compromise] Keep n_jobs=1 to avoid Python 3.7's _winapi error
+        n_jobs=1
     )
-    print("Optimization complete.")
-
-    # --- 5. Output optimization results ---
-    print("\nStep 5: Outputting Bayesian Optimization results...")
-    best_accuracy = -opt_result.fun
-    best_parameters_list = opt_result.x
-
-    print(f"\nBest cross-validation accuracy: {best_accuracy:.4f}")
-    print("Best hyperparameter combination found:")
-    # The value for max_features will now be 'sqrt' or 'log2'
-    print(f"  max_features:     {best_parameters_list[0]}")
-    print(f"  min_samples_leaf: {best_parameters_list[1]}")
-    print(f"  n_estimators:     {best_parameters_list[2]}")
-    print(f"  max_depth:        {best_parameters_list[3]}")
-
-    best_params = {
-        'max_features': best_parameters_list[0],
-        'min_samples_leaf': best_parameters_list[1],
-        'n_estimators': best_parameters_list[2],
-        'max_depth': best_parameters_list[3],
-        'criterion': 'gini',
-        'random_state': 42
+    # Store results in a standard dictionary format
+    params_list_gp = opt_result_gp.x
+    optimization_results['BO (GP)'] = {
+        'score': -opt_result_gp.fun,
+        'params_dict': {
+            'max_features': params_list_gp[0],
+            'min_samples_leaf': params_list_gp[1],
+            'n_estimators': params_list_gp[2],
+            'max_depth': params_list_gp[3]
+        }
     }
 
+    # --- 4.B: Bayesian Optimization (BO-RF) ---
+    print("\nRunning 2/4: Bayesian Optimization (Random Forest)...")
+    opt_result_rf = forest_minimize(
+        func=objective_function_skopt,
+        dimensions=search_space,
+        n_calls=N_CALLS,
+        n_initial_points=N_INITIAL_POINTS,
+        random_state=42,
+        n_jobs=1
+    )
+    params_list_rf = opt_result_rf.x
+    optimization_results['BO (RF)'] = {
+        'score': -opt_result_rf.fun,
+        'params_dict': {
+            'max_features': params_list_rf[0],
+            'min_samples_leaf': params_list_rf[1],
+            'n_estimators': params_list_rf[2],
+            'max_depth': params_list_rf[3]
+        }
+    }
+
+    # --- 4.C: Random Search (Baseline) ---
+    print("\nRunning 3/4: Random Search...")
+    opt_result_dummy = dummy_minimize(
+        func=objective_function_skopt,
+        dimensions=search_space,
+        n_calls=N_CALLS,
+        random_state=42
+    )
+    params_list_dummy = opt_result_dummy.x
+    optimization_results['Random Search'] = {
+        'score': -opt_result_dummy.fun,
+        'params_dict': {
+            'max_features': params_list_dummy[0],
+            'min_samples_leaf': params_list_dummy[1],
+            'n_estimators': params_list_dummy[2],
+            'max_depth': params_list_dummy[3]
+        }
+    }
+
+    # --- 4.D: Genetic Algorithm (GA) ---
+    if ga is not None:
+        print("\nRunning 4/4: Genetic Algorithm (GA)...")
+        # Define the search space for GA
+        # Matches the 'search_space'
+        varbound = np.array([
+            [0, 1],  # max_features: 0='sqrt', 1='log2'
+            [3, 10],  # min_samples_leaf
+            [5, 50],  # n_estimators
+            [3, 15]  # max_depth
+        ])
+        # vartype = ['int', 'int', 'int', 'int'] # <--- [Deleted] This line is no longer needed
+
+        # To get ~N_CALLS evaluations: population * max_num_iteration ~= N_CALLS
+        ga_pop_size = 10
+        ga_max_iter = 5  # Total evals = 10 * 5 = 50
+
+        # --- [FIX] ---
+        # 1. Define algorithm_parameters dictionary separately
+        algorithm_parameters_dict = {
+            'max_num_iteration': ga_max_iter,
+            'population_size': ga_pop_size,
+            'elit_ratio': 0.01,
+            'parents_portion': 0.3,
+            'crossover_probability': 0.5,
+            'mutation_probability': 0.1,
+            'crossover_type': 'uniform',
+            'max_iteration_without_improv': None
+        }
+
+        # 2. Call the constructor with the correct parameter 'variable_type'
+        ga_model = ga(
+            function=objective_function_ga,
+            dimension=4,
+            variable_type='int',  # <--- [FIX] Changed 'variable_type_array' to 'variable_type'
+            variable_boundaries=varbound,
+            algorithm_parameters=algorithm_parameters_dict
+        )
+        # --- [END FIX] ---
+
+        ga_model.run()
+
+        # Get best parameters and map them to our dict format
+        ga_best_params = ga_model.best_variable
+        optimization_results['GA'] = {
+            'score': -ga_model.best_function,
+            'params_dict': {
+                'max_features': 'sqrt' if int(ga_best_params[0]) == 0 else 'log2',
+                'min_samples_leaf': int(ga_best_params[1]),
+                'n_estimators': int(ga_best_params[2]),
+                'max_depth': int(ga_best_params[3])
+            }
+        }
+    else:
+        print("\nSkipping 4/4: Genetic Algorithm (GA) (library not found).")
+
+    print("\n" + "=" * 50)
+    print("Step 4: Optimization Comparison Complete.")
+    print("=" * 50)
+    print("\nNOTE: PSO was not run as it is ill-suited for mixed (categorical/integer) search spaces.")
+
+    # --- 5. [REVISED] Output optimization results and select best ---
+    print("\nStep 5: Outputting Optimization Comparison results...")
+
+    print("\n--- Optimization Performance Summary ---")
+    print(f"{'Algorithm':<20} | {'Best CV Score':<15} | {'Parameters'}")
+    print("-" * 70)
+
+    best_algo = ''
+    best_score = -1.0
+
+    for algo, results in optimization_results.items():
+        score = results['score']
+        params = results['params_dict']
+        print(f"{algo:<20} | {score:<15.4f} | {params}")
+
+        if score > best_score:
+            best_score = score
+            best_algo = algo
+
+    # Select the overall best parameters to use for the rest of the script
+    best_params_from_opt = optimization_results[best_algo]['params_dict']
+
+    print("-" * 70)
+    print(f"\n--- Overall Best Algorithm: {best_algo} (Score: {best_score:.4f}) ---")
+    print("Using these parameters for the final model.")
+    print(f"  max_features:     {best_params_from_opt['max_features']}")
+    print(f"  min_samples_leaf: {best_params_from_opt['min_samples_leaf']}")
+    print(f"  n_estimators:     {best_params_from_opt['n_estimators']}")
+    print(f"  max_depth:        {best_params_from_opt['max_depth']}")
+
+    # This is the final parameter set for Step 6
+    best_params = best_params_from_opt.copy()
+    best_params['criterion'] = 'gini'
+    best_params['random_state'] = 42
+
     # --- 6. Train final model with best parameters (on all features) ---
-    print("\nStep 6: Training final model with best parameters on *all* selected features...")
+    print("\nStep 6: Training final model with *best* parameters on *all* selected features...")
+    # best_params is now the dictionary from the winning algorithm
     final_rf_model = RandomForestClassifier(**best_params)
-    # [Code Improvement] Train using scaled data
     final_rf_model.fit(X_train_scaled, y_train)
 
-    # [Code Improvement] Evaluate using scaled data
     test_accuracy = final_rf_model.score(X_test_scaled, y_test)
     print(f"Final model accuracy on test set (all selected features): {test_accuracy:.4f}")
 
@@ -314,14 +493,14 @@ if __name__ == "__main__":
     print("Calculating SHAP values (this may take longer for multi-class)...")
 
     explainer = shap.TreeExplainer(final_rf_model)
-    # [Code Improvement] SHAP explainer must use the same data as when the model was trained (X_train_scaled)
+    # SHAP explainer must use the same data as when the model was trained (X_train_scaled)
     shap_exp = explainer(X_train_scaled)
     shap_values_tensor = shap_exp.values
 
     print(f"SHAP values tensor shape: {shap_values_tensor.shape}")
 
     vals = np.abs(shap_values_tensor).mean(axis=(0, 2))
-    # [Code Improvement] Get feature names from X_train (DataFrame)
+    # Get feature names from X_train (DataFrame)
     feature_names = X_train.columns
 
     shap_importance_df = pd.DataFrame({
@@ -337,13 +516,13 @@ if __name__ == "__main__":
 
     print(f"\nSelected Top {TOP_K_FEATURES} features: {top_features}")
 
-    # [Code Improvement] Select new feature subset from original DataFrames
+    # Select new feature subset from original DataFrames
     X_train_shap_selected = X_train[top_features]
     X_test_shap_selected = X_test[top_features]
 
     print(f"New training set dimensions: {X_train_shap_selected.shape}")
 
-    # [Code Improvement] Must create a new Scaler for this new data subset
+    # Must create a new Scaler for this new data subset
     scaler_shap = StandardScaler()
     X_train_shap_scaled = scaler_shap.fit_transform(X_train_shap_selected)
     X_test_shap_scaled = scaler_shap.transform(X_test_shap_selected)
@@ -374,13 +553,13 @@ if __name__ == "__main__":
         FOD = [f'Class {i}' for i in range(N_CLASSES)]
 
         N_SAMPLES_TO_TEST = 5
-        # [Code Improvement] Get scaled test samples for prediction
+        # Get scaled test samples for prediction
         X_test_sample_scaled = X_test_scaled[:N_SAMPLES_TO_TEST, :]
         y_test_sample = y_test.iloc[:N_SAMPLES_TO_TEST].values  # .values to convert to numpy
 
         all_tree_probs = []
         for tree in final_rf_model.estimators_:
-            # [Code Improvement] Tree models must use scaled data for prediction
+            # Tree models must use scaled data for prediction
             all_tree_probs.append(tree.predict_proba(X_test_sample_scaled))
 
         print(f"Obtained predictions from {len(all_tree_probs)} trees for {N_SAMPLES_TO_TEST} samples.")
@@ -389,7 +568,7 @@ if __name__ == "__main__":
             print(f"\n--- Fusing Test Sample {sample_idx} ---")
             print(f"True Label: {y_test_sample[sample_idx]}")
 
-            # [Code Improvement] Standard RF must also use scaled data
+            # Standard RF must also use scaled data
             standard_rf_probs = final_rf_model.predict_proba(X_test_sample_scaled)[sample_idx]
             standard_rf_pred = final_rf_model.predict(X_test_sample_scaled)[sample_idx]
             print(f"Standard RF prediction: {standard_rf_pred} (Top prob: {np.max(standard_rf_probs):.3f})")
@@ -451,9 +630,6 @@ if __name__ == "__main__":
 
             # 8.D: Decision (using NumPy)
             # For singleton BBAs, the Pignistic probability is the BBA vector itself
-
-            prob_dict = {i: fused_bba_vec[i] for i in range(N_CLASSES)}
-
             ds_pred = np.argmax(fused_bba_vec)
             ds_max_prob = fused_bba_vec[ds_pred]
 
@@ -462,17 +638,152 @@ if __name__ == "__main__":
             if ds_pred == standard_rf_pred:
                 print("  -> DS prediction matches standard RF.")
             else:
-                # [Code Improvement] Fixed typo from standard_fs_pred
                 print(f"  -> DS prediction differs from standard RF ({standard_rf_pred}).")
 
     except Exception as e:
         print(f"\nError during DS fusion in Step 8: {e}")
         print("DS fusion part may not have executed correctly.")
-    # --- [Code Improvement] End ---
+    # --- End ---
 
+    # --- 9. (New) Ablation Study ---
+    print("\n" + "=" * 50)
+    print("Step 9: Ablation Study")
+    print("=" * 50)
+
+    # --- Strategy 3: Remove the improved Bayesian optimization algorithm ---
+    # Compare "Default RF" with the "winning optimization algorithm from Step 4"
+    print("\n--- Strategy 3: No Optimization (Default RF) ---")
+    print("Training default Random Forest...")
+    # Use selected features, but default hyperparameters
+    rf_default = RandomForestClassifier(random_state=42)
+    # We still use the *selected* features (X_train_scaled) from the main script
+    rf_default.fit(X_train_scaled, y_train)
+    acc_strategy_3 = rf_default.score(X_test_scaled, y_test)
+    print(f"Accuracy (Default RF, {X_train.shape[1]} features): {acc_strategy_3:.4f}")
+
+    # --- Strategies 1 & 2: DS Fusion Ablation ---
+    print("\n--- Strategies 1 & 2: DS Fusion Ablation (IDS-I & IDS-L) ---")
+    print("Calculating predictions for all trees on the *entire* test set...")
+
+    # We use the 'final_rf_model' (the one *with* Bayesian Opt) as the base for DS fusion
+    all_tree_probs_test = []
+    for tree in final_rf_model.estimators_:
+        all_tree_probs_test.append(tree.predict_proba(X_test_scaled))
+
+    print(f"...Done. Obtained {len(all_tree_probs_test)} tree predictions for {X_test_scaled.shape[0]} test samples.")
+
+    n_test_samples = X_test_scaled.shape[0]
+    n_trees = len(final_rf_model.estimators_)
+    max_ent = np.log2(N_CLASSES) if N_CLASSES > 1 else 1.0
+
+    preds_strategy_1 = []  # IDS-I
+    preds_strategy_2 = []  # IDS-L
+    preds_ids_full = []  # Full IDS (for comparison)
+
+    print("Fusing predictions for each test sample (this may take a moment)...")
+
+    for sample_idx in range(n_test_samples):
+        # 1. Get all BBAs (probability vectors) for this sample
+        tree_bbas_vecs = [all_tree_probs_test[tree_idx][sample_idx] for tree_idx in range(n_trees)]
+
+        # 2. Calculate weights (Entropy)
+        tree_entropies = []
+        for bba_vec in tree_bbas_vecs:
+            probs_sum = np.sum(bba_vec)
+            if probs_sum > 0:
+                probs_norm = bba_vec / probs_sum
+            else:
+                # Handle case of all-zero probabilities (should be rare)
+                probs_norm = np.ones(N_CLASSES) / N_CLASSES
+            ent = shannon_entropy_scipy(probs_norm, base=2)
+            tree_entropies.append(ent)
+
+        weights_entropy = 1.0 - (np.array(tree_entropies) / max_ent)
+
+        # 3. Calculate weights (Distance/Conflict)
+        dist_matrix = np.zeros((n_trees, n_trees))
+        for i in range(n_trees):
+            for j in range(i + 1, n_trees):
+                dist = jousselme_distance_simple(tree_bbas_vecs[i], tree_bbas_vecs[j])
+                dist_matrix[i, j] = dist_matrix[j, i] = dist
+
+        avg_distances = np.mean(dist_matrix, axis=1)
+        max_dist = np.max(avg_distances)
+        if max_dist == 0:
+            weights_distance = np.ones(n_trees)
+        else:
+            weights_distance = 1.0 - (avg_distances / max_dist)
+
+        # 4. Apply weighting strategies
+        
+        # Full IDS (Baseline for fusion)
+        weights_ids = weights_entropy * weights_distance
+        weights_sum_ids = np.sum(weights_ids)
+        if weights_sum_ids > 0:
+            final_weights_ids = weights_ids / weights_sum_ids
+        else:
+            final_weights_ids = np.ones(n_trees) / n_trees
+
+        # Strategy 1: IDS-I (Entropy only)
+        weights_s1 = weights_entropy
+        weights_sum_s1 = np.sum(weights_s1)
+        if weights_sum_s1 > 0:
+            final_weights_s1 = weights_s1 / weights_sum_s1
+        else:
+            final_weights_s1 = np.ones(n_trees) / n_trees
+            
+        # Strategy 2: IDS-L (Distance/Conflict only)
+        weights_s2 = weights_distance
+        weights_sum_s2 = np.sum(weights_s2)
+        if weights_sum_s2 > 0:
+            final_weights_s2 = weights_s2 / weights_sum_s2
+        else:
+            final_weights_s2 = np.ones(n_trees) / n_trees
+
+        # 5. Fuse and get decisions
+        bba_matrix = np.array(tree_bbas_vecs)  # (n_trees, n_classes)
+
+        fused_bba_ids = np.dot(final_weights_ids.reshape(1, -1), bba_matrix).flatten()
+        fused_bba_s1 = np.dot(final_weights_s1.reshape(1, -1), bba_matrix).flatten()
+        fused_bba_s2 = np.dot(final_weights_s2.reshape(1, -1), bba_matrix).flatten()
+
+        preds_ids_full.append(np.argmax(fused_bba_ids))
+        preds_strategy_1.append(np.argmax(fused_bba_s1))
+        preds_strategy_2.append(np.argmax(fused_bba_s2))
+
+    print("...Fusion complete.")
+
+    # --- 6. Calculate accuracies and show results ---
+    print("\nCalculating final ablation accuracies...")
+
+    # Baseline: RF w/ Bayesian Opt (from Step 6)
+    acc_baseline = test_accuracy 
+    
+    # Full IDS (re-calculated on full test set)
+    acc_ids_full = accuracy_score(y_test, preds_ids_full)
+    
+    # Strategy 1
+    acc_strategy_1 = accuracy_score(y_test, preds_strategy_1)
+    
+    # Strategy 2
+    acc_strategy_2 = accuracy_score(y_test, preds_strategy_2)
+    
+    # Strategy 3 (already calculated)
+    
+    print("\n" + "=" * 50)
+    print("--- ABLATION STUDY RESULTS ---")
+    print("=" * 50)
+    print(f"Baseline (RF w/ {best_algo} Opt):   {acc_baseline:.4f} (Accuracy from Step 6)")
+    print(f"Strategy 3 (RF w/o Optimization):    {acc_strategy_3:.4f}")
+    print("-" * 50)
+    print(f"Full IDS (Entropy * Conflict):       {acc_ids_full:.4f} (DS fusion on Baseline model)")
+    print(f"Strategy 1 (IDS-I, Entropy only):    {acc_strategy_1:.4f}")
+    print(f"Strategy 2 (IDS-L, Conflict only):   {acc_strategy_2:.4f}")
+    print("=" * 50)
+    # --- [NEW] End of Step 9 ---
+    
     # --- Restore all warnings ---
     warnings.filterwarnings("default", category=UserWarning)
     # --- End ---
 
     print("\n--- Script execution finished ---")
-
